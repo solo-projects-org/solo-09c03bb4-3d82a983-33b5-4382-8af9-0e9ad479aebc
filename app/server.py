@@ -13,6 +13,9 @@ Endpoints (all bodies are JSON unless noted):
     POST   /sessions/{id}/links/{rel}/disable
     POST   /sessions/{id}/links/{rel}/enable
     POST   /sessions/{id}/finish                        -> selected paragraphs
+    POST   /sessions/{id}/annotations/chunks?from=k     -> annotation status
+    POST   /sessions/{id}/annotations/finish            -> annotation status
+    GET    /sessions/{id}/evaluation                    -> coreference pairs
     DELETE /sessions/{id}
 
 The request body of ``/chunks`` is fed to the XML parser exactly as it
@@ -30,10 +33,11 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from coref import AnnotationError, AnnotationStateError  # noqa: E402
 from transcript import (  # noqa: E402
     Session,
     SessionStateError,
@@ -207,6 +211,9 @@ PARA_RE = re.compile(r"^/sessions/([^/]+)/paragraphs/(\d+)$")
 SELECT_RE = re.compile(r"^/sessions/([^/]+)/paragraphs/(\d+)/(select|deselect)$")
 LINK_RE = re.compile(r"^/sessions/([^/]+)/links/([^/]+)/(enable|disable)$")
 CHUNK_RE = re.compile(r"^/sessions/([^/]+)/chunks$")
+ANNO_CHUNK_RE = re.compile(r"^/sessions/([^/]+)/annotations/chunks$")
+ANNO_FINISH_RE = re.compile(r"^/sessions/([^/]+)/annotations/finish$")
+EVAL_RE = re.compile(r"^/sessions/([^/]+)/evaluation$")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -336,6 +343,36 @@ class Handler(BaseHTTPRequestHandler):
         if m and method == "POST":
             return self._ingest(m.group(1))
 
+        m = ANNO_CHUNK_RE.match(path)
+        if m and method == "POST":
+            query = parse_qs(urlparse(self.path).query)
+            resume_from = None
+            if "from" in query:
+                try:
+                    resume_from = int(query["from"][0])
+                except (ValueError, IndexError):
+                    raise ApiError(
+                        400, "bad_from", "'from' must be an integer paragraph number"
+                    )
+                if resume_from < 1:
+                    raise ApiError(
+                        400, "bad_from", "'from' must be a positive paragraph number"
+                    )
+            return self._ingest_annotations(m.group(1), resume_from)
+
+        m = ANNO_FINISH_RE.match(path)
+        if m and method == "POST":
+            session = REGISTRY.get(m.group(1))
+            self._reject_body()
+            result = self._wrap(session.finish_annotations)
+            return self._send(200, result)
+
+        m = EVAL_RE.match(path)
+        if m and method == "GET":
+            session = REGISTRY.get(m.group(1))
+            result = self._wrap(session.evaluation)
+            return self._send(200, result)
+
         m = SELECT_RE.match(path)
         if m and method == "POST":
             sid, number, action = m.group(1), int(m.group(2)), m.group(3)
@@ -432,6 +469,25 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(409, "invalid_state", str(exc))
         return self._send(200, summary)
 
+    def _ingest_annotations(self, sid, resume_from):
+        session = REGISTRY.get(sid)
+        self._body_consumed = True
+        reader = BodyReader(self)
+        try:
+            summary = session.feed_annotations_stream(reader.chunks(), resume_from)
+        except AnnotationError as exc:
+            # A broken/mismatched annotation stream is reported with the
+            # paragraph from which the arrays must be re-uploaded.
+            return self._send(exc.status, {"error": exc.as_dict()})
+        except AnnotationStateError as exc:
+            return self._send(exc.status, {"error": exc.as_dict()})
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            raise ApiError(400, "aborted_body", "request body was interrupted")
+        except ConnectionError as exc:
+            raise ApiError(400, "aborted_body", str(exc))
+        return self._send(200, summary)
+
     # ------------------------------------------------------------ error glue
 
     def _wrap(self, fn):
@@ -447,6 +503,12 @@ class Handler(BaseHTTPRequestHandler):
                 paragraph=exc.number,
                 current_version=exc.current,
             )
+        except AnnotationError as exc:
+            raise ApiError(
+                exc.status, exc.code, str(exc), resume_from=exc.resume_from, **exc.extra
+            )
+        except AnnotationStateError as exc:
+            raise ApiError(exc.status, exc.code, str(exc), **exc.extra)
         except SessionStateError as exc:
             raise ApiError(exc.status, exc.code, str(exc))
         except TranscriptError as exc:

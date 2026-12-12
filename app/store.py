@@ -39,6 +39,23 @@ CREATE INDEX IF NOT EXISTS mentions_paragraph ON mentions (paragraph);
 CREATE TEMP TABLE IF NOT EXISTS affected_paragraphs (
     number INTEGER PRIMARY KEY
 );
+-- Coreference evaluation: one row per uploaded annotation array ...
+CREATE TABLE IF NOT EXISTS eval_anno (
+    paragraph INTEGER PRIMARY KEY,
+    ids       TEXT NOT NULL
+);
+-- ... and one row per evaluated mention (both sides of its paragraph closed).
+-- Mention rows live on disk so resident memory stays independent of the
+-- paragraph count; only the (ref, human) cell counts stay in memory.
+CREATE TABLE IF NOT EXISTS eval_mentions (
+    paragraph INTEGER NOT NULL,
+    idx       INTEGER NOT NULL,
+    ref       TEXT    NOT NULL,
+    human     TEXT    NOT NULL,
+    PRIMARY KEY (paragraph, idx)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS eval_mentions_cell
+    ON eval_mentions (ref, human, paragraph, idx);
 """
 
 
@@ -175,6 +192,88 @@ class ParagraphStore:
 
     def clear_selections(self):
         self.db.execute("UPDATE paragraphs SET selected = 0 WHERE selected <> 0")
+
+    # ---------------------------------------------------- coreference support
+
+    def paragraph_refs(self, number):
+        """Ordered refs (with duplicates) of a stored paragraph, or None."""
+        row = self.db.execute(
+            "SELECT body FROM paragraphs WHERE number = ?", (number,)
+        ).fetchone()
+        if row is None:
+            return None
+        return [value for kind, value in json.loads(row[0]) if kind == "r"]
+
+    def add_anno(self, paragraph, ids):
+        self.db.execute(
+            "INSERT INTO eval_anno (paragraph, ids) VALUES (?, ?)",
+            (paragraph, json.dumps(ids, separators=(",", ":"))),
+        )
+
+    def get_anno(self, paragraph):
+        row = self.db.execute(
+            "SELECT ids FROM eval_anno WHERE paragraph = ?", (paragraph,)
+        ).fetchone()
+        return None if row is None else json.loads(row[0])
+
+    def delete_anno_from(self, paragraph):
+        self.db.execute("DELETE FROM eval_anno WHERE paragraph >= ?", (paragraph,))
+
+    def add_eval_mentions(self, paragraph, refs, humans):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            for idx, (ref, human) in enumerate(zip(refs, humans), 1):
+                self.db.execute(
+                    "INSERT INTO eval_mentions (paragraph, idx, ref, human)"
+                    " VALUES (?, ?, ?, ?)",
+                    (paragraph, idx, ref, str(human)),
+                )
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def unmarry_from(self, paragraph, cells):
+        """Delete evaluated mentions >= *paragraph*, decrementing *cells*.
+
+        Pages through the rows in bounded batches so that rolling back a long
+        tail does not materialise it in memory.
+        """
+        while True:
+            rows = self.db.execute(
+                "SELECT paragraph, idx, ref, human FROM eval_mentions"
+                " WHERE paragraph >= ? ORDER BY paragraph, idx LIMIT 500",
+                (paragraph,),
+            ).fetchall()
+            if not rows:
+                return
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                for number, idx, ref, human in rows:
+                    self.db.execute(
+                        "DELETE FROM eval_mentions"
+                        " WHERE paragraph = ? AND idx = ?",
+                        (number, idx),
+                    )
+                    key = (ref, int(human))
+                    remaining = cells.get(key, 0) - 1
+                    if remaining <= 0:
+                        cells.pop(key, None)
+                    else:
+                        cells[key] = remaining
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def first_mention(self, ref, human):
+        """Earliest evaluated (paragraph, idx) of a (ref, human) cell."""
+        row = self.db.execute(
+            "SELECT paragraph, idx FROM eval_mentions"
+            " WHERE ref = ? AND human = ? ORDER BY paragraph, idx LIMIT 1",
+            (ref, str(human)),
+        ).fetchone()
+        return None if row is None else (row[0], row[1])
 
     # ------------------------------------------------------------------- reads
 

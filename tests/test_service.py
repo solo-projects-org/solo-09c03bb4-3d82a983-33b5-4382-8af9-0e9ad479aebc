@@ -26,6 +26,11 @@ from transcript import (  # noqa: E402
     TruncatedXMLError,
     UnknownParagraph,
 )
+from coref import (  # noqa: E402
+    AnnotationError,
+    AnnotationStateError,
+    EvaluationVoidError,
+)
 
 
 def make_session():
@@ -419,6 +424,450 @@ class HttpTests(unittest.TestCase):
         status, payload = self.request("POST", "/sessions/%s/finish" % sid)
         self.assertEqual(status, 400)
         self.assertEqual(payload["error"]["code"], "truncated_xml")
+
+
+# --------------------------------------------------------------------------
+# Coreference evaluation
+# --------------------------------------------------------------------------
+
+# Four paragraphs, three refs, no relations: 甲=#a, 乙=#b, 丙=#c.
+COREF_XML = (
+    "<doc>"
+    '<p><persName ref="#a">甲</persName></p>'
+    '<p><persName ref="#b">乙</persName></p>'
+    '<p><persName ref="#a">甲</persName>和<persName ref="#b">乙</persName>。</p>'
+    '<p><persName ref="#c">丙</persName>。</p>'
+    "</doc>"
+)
+# The human says #a and #b are the same person (1), #c is another (2).
+COREF_ANNO = json.dumps([[1], [1], [1, 2], [2]]).encode()
+
+# Same transcript plus a relation merging #a and #b.
+COREF_LINK_XML = (
+    "<doc>"
+    '<p><persName ref="#a">甲</persName></p>'
+    '<p><persName ref="#b">乙</persName></p>'
+    '<link xml:id="L1" target="#a #b"/>'
+    '<p><persName ref="#a">甲</persName>和<persName ref="#b">乙</persName>。</p>'
+    '<p><persName ref="#c">丙</persName>。</p>'
+    "</doc>"
+)
+
+# BASIC (see above) annotated so that 老林/林师傅 share person 1.
+BASIC_ANNO = json.dumps([[1], [1], [2], [1, 2]]).encode()
+
+
+def feed_pair(xml, anno, xml_size=None, anno_size=None):
+    """Feed both streams in chunks of the given sizes, returning the session."""
+    session = make_session()
+    xml = xml.encode() if isinstance(xml, str) else xml
+    xs = xml_size or len(xml) or 1
+    for i in range(0, len(xml), xs):
+        session.feed(xml[i : i + xs])
+    ys = anno_size or len(anno) or 1
+    for i in range(0, len(anno), ys):
+        session.feed_annotations(anno[i : i + ys])
+    return session
+
+
+def evaluation_of(session):
+    result = session.evaluation()
+    result.pop("session")
+    return result
+
+
+class CorefTests(unittest.TestCase):
+    def test_pair_counts_and_examples(self):
+        session = feed_pair(COREF_XML, COREF_ANNO)
+        result = session.evaluation()
+        # 误并: only 乙's two sites (p2#b->1, p3#b->2) share a pseudonym
+        # across human ids.
+        self.assertEqual(result["false_merges"]["pairs"], 1)
+        self.assertEqual(
+            result["false_merges"]["example"],
+            {
+                "first": {"paragraph": 2, "mention": 1},
+                "second": {"paragraph": 3, "mention": 2},
+            },
+        )
+        # 漏并: human 1 spans {#a,#b} (2 pairs) and human 2 spans {#b,#c}
+        # (1 pair).
+        self.assertEqual(result["missed_merges"]["pairs"], 3)
+        self.assertEqual(
+            result["missed_merges"]["example"],
+            {
+                "first": {"paragraph": 1, "mention": 1},
+                "second": {"paragraph": 2, "mention": 1},
+            },
+        )
+        self.assertEqual(result["state"], "partial")
+        session.finish()
+        self.assertEqual(session.evaluation()["state"], "final")
+
+    def test_chunking_and_interleaving_are_irrelevant(self):
+        reference = evaluation_of(feed_pair(COREF_LINK_XML, COREF_ANNO))
+        for xml_size, anno_size in ((1, 1), (3, 5), (7, 2), (4096, 4096)):
+            with self.subTest(xml_size=xml_size, anno_size=anno_size):
+                got = evaluation_of(
+                    feed_pair(COREF_LINK_XML, COREF_ANNO, xml_size, anno_size)
+                )
+                self.assertEqual(got, reference)
+        # Annotation completely first, XML afterwards.
+        session = make_session()
+        session.feed_annotations(COREF_ANNO)
+        session.feed(COREF_LINK_XML.encode())
+        self.assertEqual(evaluation_of(session), reference)
+        # Strictly alternating single bytes.
+        xml = COREF_LINK_XML.encode()
+        session = make_session()
+        for i in range(max(len(xml), len(COREF_ANNO))):
+            if i < len(xml):
+                session.feed(xml[i : i + 1])
+            if i < len(COREF_ANNO):
+                session.feed_annotations(COREF_ANNO[i : i + 1])
+        self.assertEqual(evaluation_of(session), reference)
+
+    def test_link_toggle_updates_pairs(self):
+        session = feed_pair(COREF_LINK_XML, COREF_ANNO)
+        result = session.evaluation()
+        self.assertEqual(
+            (result["false_merges"]["pairs"], result["missed_merges"]["pairs"]),
+            (3, 1),
+        )
+        session.set_link_active("L1", False)
+        result = session.evaluation()
+        self.assertEqual(
+            (result["false_merges"]["pairs"], result["missed_merges"]["pairs"]),
+            (1, 3),
+        )
+        session.set_link_active("L1", True)
+        result = session.evaluation()
+        self.assertEqual(
+            (result["false_merges"]["pairs"], result["missed_merges"]["pairs"]),
+            (3, 1),
+        )
+
+    def test_mismatch_rolls_back_and_resume_restores(self):
+        session = feed_pair(COREF_LINK_XML, b"")
+        with self.assertRaises(AnnotationError) as ctx:
+            session.feed_annotations(b"[[1],[1],[1]]")
+        err = ctx.exception
+        self.assertEqual(err.code, "annotation_mismatch")
+        self.assertEqual(err.resume_from, 3)
+        # Statistics from paragraph 3 on were revoked; 1-2 stay evaluated.
+        result = session.evaluation()
+        self.assertEqual(result["annotations"]["state"], "error")
+        self.assertEqual(result["annotations"]["evaluated"], 2)
+        self.assertEqual(result["annotations"]["error"]["resume_from"], 3)
+        # Continuing without a resume point is rejected.
+        with self.assertRaises(AnnotationStateError) as ctx:
+            session.feed_annotations(b"[[1,2],[2]]")
+        self.assertEqual(ctx.exception.code, "annotation_restart_required")
+        # Re-upload from the reported paragraph; the tail is recomputed.
+        session.feed_annotations(b"[[1,2],[2]]", resume_from=3)
+        result = session.evaluation()
+        self.assertEqual(result["annotations"]["state"], "complete")
+        self.assertEqual(
+            (result["false_merges"]["pairs"], result["missed_merges"]["pairs"]),
+            (3, 1),
+        )
+
+    def test_extra_arrays_rejected_once_transcript_is_final(self):
+        session = feed_pair(COREF_LINK_XML, b"")
+        session.finish()
+        with self.assertRaises(AnnotationError) as ctx:
+            session.feed_annotations(b"[[1],[1],[1,2],[2],[3]]")
+        self.assertEqual(ctx.exception.code, "annotation_mismatch")
+        self.assertEqual(ctx.exception.resume_from, 5)
+        # Re-uploading an empty tail from paragraph 5 completes the document.
+        session.feed_annotations(b"[]", resume_from=5)
+        self.assertEqual(session.evaluation()["state"], "final")
+
+    def test_short_annotation_detected_when_transcript_finishes(self):
+        session = make_session()
+        session.feed_annotations(b"[[1],[1]]")
+        session.feed(COREF_LINK_XML.encode())
+        session.finish()
+        result = session.evaluation()
+        self.assertEqual(result["annotations"]["state"], "error")
+        self.assertEqual(result["annotations"]["error"]["resume_from"], 3)
+        session.feed_annotations(b"[[1,2],[2]]", resume_from=3)
+        self.assertEqual(session.evaluation()["state"], "final")
+
+    def test_truncated_annotation(self):
+        session = feed_pair(COREF_LINK_XML, b"")
+        session.feed_annotations(b"[[1],[1")
+        with self.assertRaises(AnnotationError) as ctx:
+            session.finish_annotations()
+        self.assertEqual(ctx.exception.code, "truncated_annotation")
+        self.assertEqual(ctx.exception.resume_from, 2)
+        session.feed_annotations(b"[[1],[1,2],[2]]", resume_from=2)
+        self.assertEqual(
+            session.finish_annotations()["annotations"]["state"], "complete"
+        )
+
+    def test_bad_resume_point_is_rejected_without_poisoning(self):
+        session = make_session()
+        session.feed_annotations(b"[[1],[2]")
+        with self.assertRaises(AnnotationError) as ctx:
+            session.feed_annotations(b"[]", resume_from=9)
+        self.assertEqual(ctx.exception.code, "bad_resume")
+        # The stream is untouched: the document can simply continue.
+        session.feed_annotations(b",[3]]")
+        self.assertEqual(session.coref.anno_count, 3)
+        self.assertEqual(session.coref.state, "complete")
+
+    def test_invalid_annotation_documents(self):
+        cases = [
+            (b"[1,2]", 1),
+            (b'[["a"]]', 1),
+            (b"[[1],]", 2),
+            (b"[[1]]x", 2),
+            (b"[[1]]]", 2),
+        ]
+        for bad, resume_from in cases:
+            with self.subTest(bad=bad):
+                session = make_session()
+                with self.assertRaises(AnnotationError) as ctx:
+                    session.feed_annotations(bad)
+                self.assertEqual(ctx.exception.code, "invalid_annotation")
+                self.assertEqual(ctx.exception.resume_from, resume_from)
+
+    def test_xml_error_voids_evaluation(self):
+        session = make_session()
+        session.feed_annotations(COREF_ANNO)
+        with self.assertRaises(TranscriptError):
+            session.feed(b"<doc><p>x</p><oops/></doc>")
+        with self.assertRaises(EvaluationVoidError):
+            session.evaluation()
+        with self.assertRaises(EvaluationVoidError):
+            session.feed_annotations(b"[]")
+        with self.assertRaises(EvaluationVoidError):
+            session.finish_annotations()
+
+    def test_reupload_after_finish(self):
+        session = feed_pair(COREF_LINK_XML, COREF_ANNO)
+        session.finish()
+        self.assertEqual(session.evaluation()["state"], "final")
+        # A corrected annotation replaces the old one from paragraph 1.
+        session.feed_annotations(
+            json.dumps([[1], [2], [1, 2], [2]]).encode(), resume_from=1
+        )
+        result = session.evaluation()
+        self.assertEqual(result["state"], "final")
+        self.assertEqual(
+            (result["false_merges"]["pairs"], result["missed_merges"]["pairs"]),
+            (4, 2),
+        )
+
+    def test_empty_paragraphs_and_empty_document(self):
+        session = make_session()
+        session.feed(
+            b'<doc><p>no one here</p>'
+            b'<p><persName ref="#a">x</persName></p></doc>'
+        )
+        session.feed_annotations(b"[[], [1]]")
+        session.finish()
+        result = session.evaluation()
+        self.assertEqual(result["state"], "final")
+        self.assertEqual(result["false_merges"]["pairs"], 0)
+        self.assertIsNone(result["false_merges"]["example"])
+        self.assertEqual(result["missed_merges"]["pairs"], 0)
+        # An empty transcript matches an empty annotation document.
+        session = make_session()
+        session.feed(b"<doc></doc>")
+        session.feed_annotations(b"[]")
+        session.finish()
+        self.assertEqual(session.evaluation()["state"], "final")
+
+
+class HttpCorefTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        cls.port = sock.getsockname()[1]
+        sock.close()
+        cls.proc = subprocess.Popen(
+            [sys.executable, "-m", "app.server"],
+            cwd=ROOT,
+            env=dict(os.environ, PORT=str(cls.port), HOST="127.0.0.1"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                status, _ = cls.request("GET", "/health")
+                if status == 200:
+                    return
+            except OSError:
+                time.sleep(0.05)
+        cls.proc.terminate()
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=10)
+
+    @classmethod
+    def request(cls, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", cls.port, timeout=30)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read()
+            try:
+                payload = json.loads(raw) if raw else None
+            except json.JSONDecodeError:
+                payload = raw
+            return resp.status, payload
+        finally:
+            conn.close()
+
+    def new_session(self):
+        status, payload = self.request("POST", "/sessions")
+        self.assertEqual(status, 201)
+        return payload["id"]
+
+    def post_annotations(self, sid, data, resume_from=None, chunk_size=None):
+        path = "/sessions/%s/annotations/chunks" % sid
+        if resume_from is not None:
+            path += "?from=%d" % resume_from
+        if chunk_size is None:
+            return self.request("POST", path, data)
+        status = payload = None
+        for i in range(0, len(data), chunk_size):
+            status, payload = self.request("POST", path, data[i : i + chunk_size])
+        return status, payload
+
+    def evaluation(self, sid):
+        status, payload = self.request("GET", "/sessions/%s/evaluation" % sid)
+        self.assertEqual(status, 200)
+        payload.pop("session")
+        return payload
+
+    def test_coref_flow(self):
+        sid = self.new_session()
+        status, _ = self.request(
+            "POST", "/sessions/%s/chunks" % sid, COREF_XML.encode()
+        )
+        self.assertEqual(status, 200)
+        status, payload = self.post_annotations(sid, COREF_ANNO)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["annotations"]["state"], "complete")
+        result = self.evaluation(sid)
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual(result["false_merges"]["pairs"], 1)
+        self.assertEqual(result["missed_merges"]["pairs"], 3)
+        self.assertEqual(
+            result["false_merges"]["example"],
+            {
+                "first": {"paragraph": 2, "mention": 1},
+                "second": {"paragraph": 3, "mention": 2},
+            },
+        )
+        status, _ = self.request("POST", "/sessions/%s/finish" % sid)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.evaluation(sid)["state"], "final")
+
+    def test_annotation_bytewise_equivalence(self):
+        reference = None
+        for mode in ("whole", "bytes", "chunked"):
+            sid = self.new_session()
+            self.request("POST", "/sessions/%s/chunks" % sid, COREF_XML.encode())
+            if mode == "whole":
+                status, _ = self.post_annotations(sid, COREF_ANNO)
+            elif mode == "bytes":
+                status, _ = self.post_annotations(sid, COREF_ANNO, chunk_size=1)
+            else:
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", self.port, timeout=30
+                )
+                conn.putrequest("POST", "/sessions/%s/annotations/chunks" % sid)
+                conn.putheader("Transfer-Encoding", "chunked")
+                conn.endheaders()
+                for i in range(0, len(COREF_ANNO), 3):
+                    part = COREF_ANNO[i : i + 3]
+                    conn.send(b"%x\r\n" % len(part) + part + b"\r\n")
+                conn.send(b"0\r\n\r\n")
+                resp = conn.getresponse()
+                status = resp.status
+                resp.read()
+                conn.close()
+            self.assertEqual(status, 200)
+            result = self.evaluation(sid)
+            if reference is None:
+                reference = result
+            else:
+                self.assertEqual(result, reference)
+
+    def test_mismatch_and_resume_over_http(self):
+        sid = self.new_session()
+        self.request("POST", "/sessions/%s/chunks" % sid, COREF_XML.encode())
+        status, payload = self.post_annotations(sid, b"[[1],[1],[1]]")
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "annotation_mismatch")
+        self.assertEqual(payload["error"]["resume_from"], 3)
+        # Continuing without ?from= is a conflict.
+        status, payload = self.post_annotations(sid, b"[[1,2],[2]]")
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"]["code"], "annotation_restart_required")
+        status, payload = self.post_annotations(sid, b"[[1,2],[2]]", resume_from=3)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["annotations"]["state"], "complete")
+        result = self.evaluation(sid)
+        self.assertEqual(result["missed_merges"]["pairs"], 3)
+
+    def test_truncated_annotation_over_http(self):
+        sid = self.new_session()
+        self.request("POST", "/sessions/%s/chunks" % sid, COREF_XML.encode())
+        status, _ = self.post_annotations(sid, b"[[1],")
+        self.assertEqual(status, 200)
+        status, payload = self.request(
+            "POST", "/sessions/%s/annotations/finish" % sid
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "truncated_annotation")
+        self.assertEqual(payload["error"]["resume_from"], 2)
+
+    def test_link_toggle_updates_evaluation_over_http(self):
+        sid = self.new_session()
+        self.request("POST", "/sessions/%s/chunks" % sid, BASIC.encode())
+        self.post_annotations(sid, BASIC_ANNO)
+        result = self.evaluation(sid)
+        self.assertEqual(
+            (result["false_merges"]["pairs"], result["missed_merges"]["pairs"]),
+            (0, 0),
+        )
+        status, _ = self.request("POST", "/sessions/%s/links/L1/disable" % sid)
+        self.assertEqual(status, 200)
+        result = self.evaluation(sid)
+        self.assertEqual(
+            (result["false_merges"]["pairs"], result["missed_merges"]["pairs"]),
+            (0, 2),
+        )
+        self.assertEqual(
+            result["missed_merges"]["example"],
+            {
+                "first": {"paragraph": 1, "mention": 1},
+                "second": {"paragraph": 2, "mention": 1},
+            },
+        )
+        self.request("POST", "/sessions/%s/links/L1/enable" % sid)
+        result = self.evaluation(sid)
+        self.assertEqual(result["missed_merges"]["pairs"], 0)
+
+    def test_xml_error_voids_evaluation_over_http(self):
+        sid = self.new_session()
+        status, _ = self.request(
+            "POST", "/sessions/%s/chunks" % sid, b"<doc><p>a</p><oops/></doc>"
+        )
+        self.assertEqual(status, 400)
+        status, payload = self.request("GET", "/sessions/%s/evaluation" % sid)
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"]["code"], "evaluation_void")
 
 
 if __name__ == "__main__":

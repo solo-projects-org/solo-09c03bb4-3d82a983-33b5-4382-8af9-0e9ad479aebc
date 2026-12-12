@@ -53,6 +53,9 @@ python3 -m app.server              # 同样监听 8000 端口
 | POST | `/sessions/{id}/links/{rel}/disable` | 停用关系 |
 | POST | `/sessions/{id}/links/{rel}/enable` | 恢复关系 |
 | POST | `/sessions/{id}/finish` | 收尾，按段号顺序返回入选匿名段落 |
+| POST | `/sessions/{id}/annotations/chunks` | 发送标注 JSON 字节（可任意分块）；附 `?from=k` 从第 k 段起重传 |
+| POST | `/sessions/{id}/annotations/finish` | 宣告标注传完；断尾返回 400 `truncated_annotation` |
+| GET | `/sessions/{id}/evaluation` | 共指评测：两类对数、各一个示例、是否正式结果 |
 | DELETE | `/sessions/{id}` | 删除会话 |
 
 `POST /chunks` 返回本次调用产生的段落（新建或换版）。若 XML 出错或断尾，
@@ -67,6 +70,57 @@ curl -s -X POST -d '{"version":1}' localhost:8000/sessions/$SID/paragraphs/1/sel
 curl -s -X POST localhost:8000/sessions/$SID/finish
 ```
 
+## 共指评测
+
+标注员可以另传一份人工共指编号，核对模型在哪些地方认错了人。模型稿仍走
+`/chunks`（XML），人工标注走 `/annotations/chunks`（UTF-8 JSON）。两路各自
+任意分块、交错上传均可，谁先传完都行；某段的 `<p>` 与对应内层数组都闭合，
+该段即计入评测。
+
+```json
+[[1, 2, 1], [], [2]]
+```
+
+- 顶层数组第 i 项对应第 i 段；内层数组按段内 `<persName>` 的顺序给出人物
+  编号（整数），同一个人全篇同号，编号不必连续。
+- 任意两处称呼构成一对（跨段也算）：**化名相同而人工编号不同**是误并
+  （`false_merges`），**人工编号相同而化名不同**是漏并（`missed_merges`）。
+- 新增或启停 `<link>` 后，评测立即按当前化名重算，无需重传。
+
+`GET /sessions/{id}/evaluation` 返回：
+
+```json
+{
+  "state": "final",
+  "xml": {"state": "finalized", "paragraphs": 3},
+  "annotations": {"state": "complete", "paragraphs": 3, "evaluated": 3},
+  "false_merges": {
+    "pairs": 1,
+    "example": {"first": {"paragraph": 1, "mention": 2},
+                "second": {"paragraph": 3, "mention": 1}}
+  },
+  "missed_merges": {"pairs": 0, "example": null}
+}
+```
+
+- 每类对数非零时各给一个示例，标出两处称呼的段号（`paragraph`）和段内
+  序号（`mention`，按 `<persName>` 顺序从 1 数）。
+- 只有两路都收尾成功（XML 经 `/finish` 收尾、标注文档闭合并与转写段数
+  相符），`state` 才是 `final` 的正式结果，否则是 `partial` 过渡结果。
+- 标注出错、断尾、段数或每段称呼数与原稿不符时返回 400，错误体带
+  `resume_from`：从该段起重传数组即可（`?from=k`，`from=1` 即从头）。
+  该段起的统计已撤销，重传后自动重算；出错后不带 `?from=` 继续发字节
+  返回 409 `annotation_restart_required`。
+- XML 出错或断尾则评测作废：`/evaluation` 返回 409 `evaluation_void`。
+- `/finish` 之后仍可重传标注；原摘编 API 与选段不受影响。
+
+```bash
+curl -s -X POST --data-binary @annotations.json "localhost:8000/sessions/$SID/annotations/chunks"
+curl -s localhost:8000/sessions/$SID/evaluation
+# 出错后按提示重传（可从头）：
+curl -s -X POST --data-binary @annotations.json "localhost:8000/sessions/$SID/annotations/chunks?from=1"
+```
+
 ## 保证
 
 - **分块无关**：按字节、按网络块或整块发送，段落、化名、版号、关系与
@@ -74,4 +128,6 @@ curl -s -X POST localhost:8000/sessions/$SID/finish
   立即派发已完成的构造，所以恰好在块边界闭合的段落马上可读。
 - **内存不随段数增长**：段落正文存放在会话私有的 SQLite 文件中（小页缓存），
   内存里只保留与人物数、关系数相关的图结构和当前正在写的段落。
+- **评测内存有界**：评测只在内存中保留 (引用 × 人工编号) 的计数格，提及
+  明细与标注数组都落在会话 SQLite 里；进程内存不随段数或两路进度差增长。
 - 测试：`python3 -m unittest discover -s tests -v`

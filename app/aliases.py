@@ -119,6 +119,15 @@ class AliasGraph:
 
     # ------------------------------------------------------------ computation
 
+    def component(self, ref):
+        """Union-find root of *ref* under the currently active relations.
+
+        Two refs share a pseudonym exactly when their components match, so
+        this is the model-side clustering used by coreference evaluation.
+        """
+        self._ensure_uf()
+        return self._find(ref)
+
     def recompute(self):
         """Rebuild aliases after a relation change.
 

@@ -18,6 +18,7 @@ import threading
 import xml.parsers.expat as expat
 
 from aliases import AliasGraph
+from coref import CorefEvaluator
 from store import ParagraphStore, render_tokens
 from xmlstream import BoundaryScanner
 
@@ -145,6 +146,11 @@ class Session:
         self._alias_sample = []
         self._scanner = BoundaryScanner()
         self._pending = b""
+        # Coreference evaluation against the human annotation stream; the
+        # annotation route has its own feed lock so the two streams can be
+        # interleaved freely.
+        self.anno_feed_lock = threading.Lock()
+        self.coref = CorefEvaluator(self)
         self._create_parser()
 
     # ------------------------------------------------------------------ setup
@@ -300,6 +306,9 @@ class Session:
         self.paragraph_count += 1
         number = self.paragraph_count
         self.store.add_paragraph(number, tokens, text, set(refs))
+        # If the annotation for this paragraph already closed, the paragraph
+        # joins the coreference evaluation right away.
+        self.coref.on_xml_paragraph(number)
         # Keep the per-request summary bounded: memory must not grow with the
         # number of paragraphs even if a whole transcript arrives in one chunk.
         if len(self._touched) < SAMPLE_LIMIT:
@@ -437,6 +446,9 @@ class Session:
                     self._record_parse_error(exc, finalizing=True)
                     raise self.error
                 self.state = "finalized"
+                # The paragraph count is final now: check it against the
+                # annotation side of the coreference evaluation.
+                self.coref.on_xml_finish()
                 return self._excerpt()
 
     # ------------------------------------------------------------- selections
@@ -496,6 +508,28 @@ class Session:
             self.graph.set_active(relation_id, bool(active))
             updated = self._apply_aliases()
             return self.graph.link_info(relation_id), updated
+
+    # ---------------------------------------------------------- coreference
+
+    def feed_annotations_stream(self, chunks, resume_from=None):
+        """Consume annotation JSON bytes (see :mod:`coref`).
+
+        *chunks* is any iterable of byte strings; *resume_from* restarts the
+        annotation document at that paragraph, discarding everything from
+        that paragraph onward.
+        """
+        return self.coref.feed_stream(chunks, resume_from)
+
+    def feed_annotations(self, data, resume_from=None):
+        return self.feed_annotations_stream([data], resume_from)
+
+    def finish_annotations(self):
+        """Declare the annotation upload complete (detects truncation)."""
+        return self.coref.finish()
+
+    def evaluation(self):
+        """Current coreference pair counts, examples and finality state."""
+        return self.coref.results()
 
     # --------------------------------------------------------------- reporting
 
