@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<transcript>
+  <p>记者：<persName ref="#lin">老林</persName>，您能说说当年的事吗？</p>
+  <p><persName ref="#lin2">林师傅</persName>：那时候我才二十岁。</p>
+  <p>记者又问了<persName ref="#zhao">赵老师</persName>。</p>
+  <link xml:id="same-person" target="#lin #lin2"/>
+  <p>后来<persName ref="#lin">老林</persName>和<persName ref="#zhao">赵老师</persName>一起回了村。</p>
+</transcript>

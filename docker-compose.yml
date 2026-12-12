@@ -1,0 +1,25 @@
+services:
+  transcript:
+    build: .
+    image: gsb-transcript:local
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      PORT: "8000"
+      HOST: "0.0.0.0"
+      # Optional: drop idle sessions after N seconds (0 = keep forever).
+      SESSION_TTL_SECONDS: "${SESSION_TTL_SECONDS:-0}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
